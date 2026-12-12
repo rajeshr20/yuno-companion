@@ -1,0 +1,10 @@
+google-genai
+ollama
+streamlit
+
+numpy
+pydantic
+python-dotenv
+pytest
+pytest-asyncio
+
