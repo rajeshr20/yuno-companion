@@ -188,3 +188,36 @@ async def test_parse_intent_fuzzy_typo_falls_back_to_llm_create_reminder() -> No
     assert intent.kind == "create_reminder"
     assert intent.task == "call Rahul"
     assert intent.time == "19:00"
+
+
+def test_fuzzy_reminder_without_task_modifies_active_or_clarifies() -> None:
+    parser = RuleIntentParser()
+
+    mod_intent = parser.parse("make the remainder at 6", ACTIVE)
+    assert mod_intent is not None
+    assert mod_intent.kind == "modify_reminder"
+    assert mod_intent.time == "18:00"
+    assert mod_intent.target_action_id == 10
+
+    clarify_intent = parser.parse("make the remainder at 6", [])
+    assert clarify_intent is not None
+    assert clarify_intent.kind == "clarify"
+    assert clarify_intent.clarification == "What should I remind you about?"
+
+
+def test_reschedule_with_and_without_active_reminder() -> None:
+    parser = RuleIntentParser()
+
+    mod_intent = parser.parse("change the time into 4pm", ACTIVE)
+    assert mod_intent is not None
+    assert mod_intent.kind == "modify_reminder"
+    assert mod_intent.time == "16:00"
+    assert mod_intent.target_action_id == 10
+
+    no_active = parser.parse("change the time into 4pm", [])
+    assert no_active is not None
+    assert no_active.kind == "clarify"
+    assert no_active.clarification == (
+        "You don't have an active reminder to change. "
+        "Say 'Remind me to <task> at <time>' to set one."
+    )

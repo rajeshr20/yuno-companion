@@ -415,3 +415,28 @@ def test_decide_without_stream_recovers_after_trial_lease_expires() -> None:
     assert router.cloud_available() is True
     d_next = router.decide("Explain gravity")
     assert d_next.route == "cloud"
+
+
+def test_release_trial_frees_slot() -> None:
+    clock = _FakeClock()
+    breaker = CircuitBreaker(failure_threshold=1, cooldown_s=10.0, clock=clock)
+    breaker.record_failure()
+    clock.advance(11.0)
+
+    assert breaker.allow() is True
+    assert breaker.allow() is False
+    breaker.release_trial()
+    assert breaker.allow() is True
+
+
+def test_half_open_normal_success_closes_breaker() -> None:
+    clock = _FakeClock()
+    breaker = CircuitBreaker(failure_threshold=1, cooldown_s=10.0, clock=clock)
+    breaker.record_failure()
+    assert breaker.state == "open"
+
+    clock.advance(11.0)
+    assert breaker.allow() is True
+    breaker.record_success()
+    assert breaker.state == "closed"
+    assert breaker.allow() is True

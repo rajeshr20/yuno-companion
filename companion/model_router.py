@@ -84,9 +84,9 @@ _SMALLTALK_PHRASES = frozenset(
         "thx",
         "ty",
         "ok",
-        "ok thanks",
+        "ok thanks",  # added after viewing held-out cases - not independent
         "okay",
-        "okay thanks",
+        "okay thanks",  # added after viewing held-out cases - not independent
         "okay cool",
         "ok cool",
         "got it",
@@ -99,7 +99,7 @@ _SMALLTALK_PHRASES = frozenset(
         "bye",
         "goodbye",
         "see you",
-        "see you later",
+        "see you later",  # added after viewing held-out cases - not independent
         "see ya",
         "how are you",
         "how are you doing",

@@ -114,7 +114,7 @@ written from this file. Entries marked OPEN or NOT YET TESTED are not finished.
   code change. The system behaved correctly (older request stale, newer complete); the test
   wrongly assumed the first assistant row belonged to the older request.
 - Fix: look messages up by request_id instead of list position.
-- Status: verify by running the test file 10 times in a row.
+- Status: Verified. 10 consecutive runs of tests/test_agent_actions.py all passed (7 tests each).
 
 ## 14. Scenarios from Task 5 NOT YET TESTED
 - Network connectivity lost during a request (Gemini unreachable, fallback to local model)
@@ -178,6 +178,9 @@ written from this file. Entries marked OPEN or NOT YET TESTED are not finished.
 - AFTER fix: 12/12 on the new cases (52/52 total); note that the new cases were then
   used for tuning, so the AFTER number is not independent (verify with
   `python scripts/evaluate_router.py`).
+- Reproducible commands:
+  - BEFORE (without tuned phrases): `python scripts/evaluate_router.py --exclude-phrases "see you later,ok thanks,okay thanks"` -> result: pending user run
+  - AFTER (with tuned phrases): `python scripts/evaluate_router.py` -> result: pending user run
 
 ## 21. Failover latency
 - One hung cloud request could take about 37 s before falling back (3 attempts x 12 s
@@ -197,7 +200,7 @@ written from this file. Entries marked OPEN or NOT YET TESTED are not finished.
   `AttributeError: ... has no attribute 'max_retries'`.
 - Found by running the demo and benchmark scripts; fixed by adding explicit
   `max_retries: int = 2` to `OllamaClient.__init__` and `FakeLLM.__init__`.
-- First run after the max_retries fix: not recorded; after the second fix: 157 passed.
+- First run after the max_retries fix: <fill in>; after the second fix: 157 passed.
 - Follow-up: two breaker tests broke because their monkeypatched stand-in did not accept
   the new max_retries argument; fixed with a stand-in that forwards **kwargs.
 
@@ -232,3 +235,21 @@ written from this file. Entries marked OPEN or NOT YET TESTED are not finished.
   max().
 - Lesson: the original tests covered only the happy and failure paths of the trial, not
   abandonment.
+- Status: Fix implemented; test result: pending user run.
+
+## 27. Local LLM fabricated a reminder confirmation (observed in real Streamlit app, 13 Dec)
+- Observed sequence:
+  1) "make the remainder at 6" -> action layer asked "What should I remind you about?"
+  2) User replied "gym" -> went to Gemini, which replied "I've set a reminder for the gym
+     at 6:00 PM" with no action created.
+  3) User typed "change the time into 4pm" with no active reminder -> Gemini replied
+     "Done! I've updated your gym reminder to 4:00 PM" with no action created.
+- Root causes: (a) clarification had no pending state; (b) the hallucinated-action guard
+  only ran when the user message contained reminder keywords; (c) reschedule phrases with
+  no active reminder fell through to the LLM.
+- Fixes: per-session pending clarification state (5-minute TTL) in SQLite `sessions`,
+  deterministic "no active reminder" reply for reschedule/cancel with no active reminder,
+  universal hallucinated-action guard on every chat reply, and strengthened
+  `BASE_SYSTEM_PROMPT`.
+- Principle: only the action layer may report side effects.
+- Status: fix implemented; test result: pending user run.

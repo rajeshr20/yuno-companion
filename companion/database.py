@@ -54,7 +54,9 @@ class Database:
                     """
                     CREATE TABLE IF NOT EXISTS sessions (
                         id TEXT PRIMARY KEY,
-                        created_at TEXT NOT NULL
+                        created_at TEXT NOT NULL,
+                        pending_reminder_time TEXT NULL,
+                        pending_reminder_at TEXT NULL
                     );
 
                     CREATE TABLE IF NOT EXISTS messages (
@@ -134,6 +136,8 @@ class Database:
             ("memories", "source_session", "TEXT NULL"),
             ("memories", "source_request_id", "TEXT NULL"),
             ("request_log", "first_token_ms", "REAL NULL"),
+            ("sessions", "pending_reminder_time", "TEXT NULL"),
+            ("sessions", "pending_reminder_at", "TEXT NULL"),
         )
         with closing(self._connect()) as conn:
             with conn:
@@ -187,6 +191,48 @@ class Database:
                     (clean_id, now),
                 )
         logger.debug("Ensured session exists: %s", clean_id)
+
+    def set_pending_reminder(
+        self,
+        session_id: str,
+        time_str: str,
+        created_at: str | None = None,
+    ) -> None:
+        """Persist a pending reminder clarification time and timestamp for `session_id`."""
+        clean_id = _validate_non_empty(session_id, "session_id")
+        clean_time = _validate_non_empty(time_str, "time_str")
+        ts = created_at if created_at is not None else _utc_now()
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute(
+                    "UPDATE sessions SET pending_reminder_time = ?, pending_reminder_at = ? WHERE id = ?",
+                    (clean_time, ts, clean_id),
+                )
+
+    def get_pending_reminder(self, session_id: str) -> dict[str, str] | None:
+        """Return `{time, created_at}` if a pending reminder clarification exists, else None."""
+        clean_id = _validate_non_empty(session_id, "session_id")
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT pending_reminder_time, pending_reminder_at FROM sessions WHERE id = ? LIMIT 1",
+                (clean_id,),
+            ).fetchone()
+        if row is None or not row["pending_reminder_time"] or not row["pending_reminder_at"]:
+            return None
+        return {
+            "time": str(row["pending_reminder_time"]),
+            "created_at": str(row["pending_reminder_at"]),
+        }
+
+    def clear_pending_reminder(self, session_id: str) -> None:
+        """Clear any pending reminder clarification for `session_id`."""
+        clean_id = _validate_non_empty(session_id, "session_id")
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute(
+                    "UPDATE sessions SET pending_reminder_time = NULL, pending_reminder_at = NULL WHERE id = ?",
+                    (clean_id,),
+                )
 
     def session_exists(self, session_id: str) -> bool:
         """Return True if a session with the given ID exists."""

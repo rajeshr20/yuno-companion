@@ -28,9 +28,22 @@ _FILLER_PREFIX_RE = re.compile(
 )
 _BARE_TIME_RE = re.compile(r"^(\d{1,2}(?::\d{2})?(?:\s*(?:am|pm))?)[.!?]*$", re.IGNORECASE)
 _MODIFY_RE = re.compile(
-    r"^(?:make\s+that|change\s+it\s+to|make\s+it|move\s+it\s+to|"
-    r"reschedule\s+(?:it|that)\s+to)\s+(.+?)[.!?]*$",
+    r"^(?:make\s+that|change\s+(?:it|that|the\s+time)\s+(?:to|into)|make\s+it|"
+    r"move\s+(?:it|that|the\s+time)\s+to|reschedule\s+(?:it|that|the\s+time)\s+to)\s+(.+?)[.!?]*$",
     re.IGNORECASE,
+)
+_NO_ACTIVE_CHANGE_VERB_RE = re.compile(
+    r"\b(?:reschedule|change|cancel|delete)\b",
+    re.IGNORECASE,
+)
+_NO_ACTIVE_TARGET_HINT_RE = re.compile(
+    r"(?:\b(?:reminder|alarm|the\s+time)\b|\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b|"
+    r"\b\d{1,2}:\d{2}\b|\b(?:at|to|into|for)\s+\d{1,2}\b)",
+    re.IGNORECASE,
+)
+_NO_ACTIVE_REMINDER_MSG = (
+    "You don't have an active reminder to change. "
+    "Say 'Remind me to <task> at <time>' to set one."
 )
 _CANCEL_RE = re.compile(
     r"^(?:cancel\s+(?:the\s+)?reminder|cancel\s+that|never\s*mind\s+(?:the\s+reminder|that)|"
@@ -53,25 +66,62 @@ _TIME_EXPR_HINT_RE = re.compile(
     r"(?:\b[a-z]?\d{1,2}(?::\d{2})?\s*(?:am|pm)\b|\b\d{1,2}:\d{2}\b)",
     re.IGNORECASE,
 )
+_TIME_WITH_PREP_RE = re.compile(
+    r"(?:\b(?:at|to|for|around|by)\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm))\b|"
+    r"\b(?:at|to|for|around|by)\s+(\d{1,2}(?::\d{2})?)\b",
+    re.IGNORECASE,
+)
+_GENERIC_REMINDER_FILLER = frozenset(
+    {
+        "make",
+        "set",
+        "change",
+        "move",
+        "put",
+        "create",
+        "add",
+        "the",
+        "a",
+        "an",
+        "my",
+        "that",
+        "it",
+        "this",
+        "for",
+        "at",
+        "to",
+        "on",
+        "me",
+        "please",
+    }
+)
+
+
+def _is_fuzzy_reminder_token(token: str) -> bool:
+    """Return True if `token` is a reminder keyword or close typo (ratio >= 0.75)."""
+    return len(token) >= 4 and bool(
+        difflib.get_close_matches(token, _FUZZY_REMINDER_TARGETS, n=1, cutoff=0.75)
+    )
 
 
 def _has_fuzzy_reminder_word(text: str) -> bool:
     """Return True if any token is a reminder keyword or close typo (ratio >= 0.75)."""
-    for token in re.findall(r"[a-z]+", text.lower()):
-        if len(token) >= 4 and difflib.get_close_matches(
-            token, _FUZZY_REMINDER_TARGETS, n=1, cutoff=0.75
-        ):
-            return True
-    return False
+    return any(_is_fuzzy_reminder_token(tok) for tok in re.findall(r"[a-z]+", text.lower()))
+
+
+def has_reminder_keyword(text: str) -> bool:
+    """Return True if `text` contains any explicit or fuzzy reminder/alarm keyword."""
+    return bool(_REMINDER_HINT_RE.search(text) or _has_fuzzy_reminder_word(text))
 
 
 class Intent(BaseModel):
     """Structured intent extracted from a user message."""
 
-    kind: Literal["chat", "create_reminder", "modify_reminder", "cancel_reminder"]
+    kind: Literal["chat", "create_reminder", "modify_reminder", "cancel_reminder", "clarify"]
     task: str | None = None
     time: str | None = None
     target_action_id: int | None = None
+    clarification: str | None = None
     confidence: float = 1.0
 
 
@@ -145,6 +195,12 @@ class RuleIntentParser:
         if _CANCEL_RE.match(cleaned):
             target_id = _latest_active_reminder_id(active_reminders)
             if target_id is None:
+                if _NO_ACTIVE_CHANGE_VERB_RE.search(cleaned) and _NO_ACTIVE_TARGET_HINT_RE.search(cleaned):
+                    return Intent(
+                        kind="clarify",
+                        clarification=_NO_ACTIVE_REMINDER_MSG,
+                        confidence=0.9,
+                    )
                 return Intent(kind="chat", confidence=0.8)
             return Intent(
                 kind="cancel_reminder",
@@ -159,6 +215,12 @@ class RuleIntentParser:
                 return None
             target_id = _latest_active_reminder_id(active_reminders)
             if target_id is None:
+                if _NO_ACTIVE_CHANGE_VERB_RE.search(cleaned) and _NO_ACTIVE_TARGET_HINT_RE.search(cleaned):
+                    return Intent(
+                        kind="clarify",
+                        clarification=_NO_ACTIVE_REMINDER_MSG,
+                        confidence=0.9,
+                    )
                 return Intent(kind="chat", confidence=0.8)
             return Intent(
                 kind="modify_reminder",
@@ -193,6 +255,43 @@ class RuleIntentParser:
                     confidence=0.95,
                 )
             return None
+
+        if _has_fuzzy_reminder_word(cleaned):
+            time_match = _TIME_WITH_PREP_RE.search(cleaned)
+            if time_match:
+                raw_time = time_match.group(1) or time_match.group(2)
+                norm_time = _normalize_time(raw_time) if raw_time else None
+                if norm_time is not None:
+                    without_time = (
+                        cleaned[: time_match.start()] + " " + cleaned[time_match.end() :]
+                    )
+                    leftover_tokens = [
+                        tok
+                        for tok in re.findall(r"[a-z0-9]+", without_time.lower())
+                        if tok not in _GENERIC_REMINDER_FILLER and not _is_fuzzy_reminder_token(tok)
+                    ]
+                    if not leftover_tokens:
+                        target_id = _latest_active_reminder_id(active_reminders)
+                        if target_id is not None:
+                            return Intent(
+                                kind="modify_reminder",
+                                time=norm_time,
+                                target_action_id=target_id,
+                                confidence=0.85,
+                            )
+                        return Intent(
+                            kind="clarify",
+                            time=norm_time,
+                            clarification="What should I remind you about?",
+                            confidence=0.9,
+                        )
+
+        if not active_reminders and _NO_ACTIVE_CHANGE_VERB_RE.search(cleaned) and _NO_ACTIVE_TARGET_HINT_RE.search(cleaned):
+            return Intent(
+                kind="clarify",
+                clarification=_NO_ACTIVE_REMINDER_MSG,
+                confidence=0.9,
+            )
 
         if _REMINDER_HINT_RE.search(cleaned):
             return None

@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from datetime import datetime, timezone
 import logging
+import re
 import time
 from typing import Any
 import uuid
 
 from companion.action_manager import ActionManager
 from companion.database import Database
-from companion.intent import Intent, LLMIntentParser, RuleIntentParser, parse_intent
+from companion.intent import (
+    Intent,
+    LLMIntentParser,
+    RuleIntentParser,
+    parse_intent,
+)
 from companion.llm_clients import LLMClient, LLMError
 from companion.memory import (
     LLMFactExtractor,
@@ -27,12 +34,30 @@ logger = logging.getLogger(__name__)
 
 MAX_USER_TEXT_LENGTH = 4000
 _FLUSH_INTERVAL_S = 0.3
+_PENDING_REMINDER_TTL_S = 300.0
+_PENDING_QUESTION_START_RE = re.compile(
+    r"^(?:what|where|who|when|how|do|does|can|could|is|are|why|which)\b",
+    re.IGNORECASE,
+)
+
+_HALLUCINATED_ACTION_RE = re.compile(
+    r"(?:(?:reminder|alarm)s?\s+(?:is\s+|has\s+been\s+)?(?:set|created|updated|scheduled|changed|cancelled|canceled)|"
+    r"i(?:'|\s?ha)ve\s+(?:set|updated|scheduled|changed|cancelled|created)|"
+    r"will\s+be\s+confirmed\s+in|"
+    r"done!?\s+i'?ve)",
+    re.IGNORECASE,
+)
+_SAFE_NO_ACTION_REPLY = (
+    "I haven't set or changed any reminder. To set one, say for example: "
+    "'Remind me to call Rahul at 6 PM'."
+)
 
 BASE_SYSTEM_PROMPT = (
     "You are YUNO, a helpful, concise, and friendly AI companion.\n"
-    "- This app can create, change, and cancel reminders. When the user wants a reminder, "
-    'they can just say e.g. "remind me to call Rahul at 6 PM". If no time is given, ask '
-    "for the time instead of saying you cannot set reminders.\n"
+    "- You cannot set, change or cancel reminders yourself. Never say you did. "
+    "Reminders are handled by a separate system.\n"
+    "- When the user wants a reminder, they can just say e.g. \"remind me to call Rahul at 6 PM\". "
+    "If no time is given, ask for the time instead of saying you cannot set reminders.\n"
     "- The app remembers lasting personal facts the user states and can forget them on "
     'request (e.g. "forget my city").\n'
     "- Momentary states (such as being tired, busy, or something only true today) are "
@@ -82,6 +107,7 @@ class AgentManager:
         memory_min_score: float = 0.43,
         memory_margin: float = 0.10,
         router: ModelRouter | None = None,
+        utc_now: Callable[[], datetime] | None = None,
     ) -> None:
         """Initialize the AgentManager with persistence, LLM, actions, memory, and router."""
         self.db = db
@@ -100,6 +126,7 @@ class AgentManager:
         self.memory_min_score = memory_min_score
         self.memory_margin = memory_margin
         self.router = router
+        self._utc_now = utc_now if utc_now is not None else (lambda: datetime.now(timezone.utc))
         self._inflight: dict[str, asyncio.Task[list[dict[str, Any]]]] = {}
 
     async def _build_context(self, session_id: str) -> list[dict[str, str]]:
@@ -255,12 +282,113 @@ class AgentManager:
         sensitive = is_sensitive(cleaned_text)
         cloud_ok = True if self.router is None else self.router.cloud_available()
         active_reminders = await asyncio.to_thread(self.action_manager.active_reminders, session_id)
+
+        pending = await asyncio.to_thread(self.db.get_pending_reminder, session_id)
+        if pending is not None:
+            await asyncio.to_thread(self.db.clear_pending_reminder, session_id)
+            try:
+                created_dt = datetime.fromisoformat(pending["created_at"])
+                age_s = (self._utc_now() - created_dt).total_seconds()
+            except ValueError:
+                age_s = _PENDING_REMINDER_TTL_S + 1.0
+
+            rule_check = self.rule_parser.parse(cleaned_text, active_reminders)
+            is_q_or_cmd = (
+                cleaned_text.endswith("?")
+                or bool(_PENDING_QUESTION_START_RE.match(cleaned_text))
+                or (rule_check is not None and rule_check.kind != "chat")
+            )
+            if 0.0 <= age_s <= _PENDING_REMINDER_TTL_S and not is_q_or_cmd and len(cleaned_text.split()) <= 8:
+                pending_intent = Intent(
+                    kind="create_reminder",
+                    task=cleaned_text,
+                    time=pending["time"],
+                    confidence=0.95,
+                )
+                result, reply_text = await self._execute_action_intent(
+                    session_id,
+                    request_id,
+                    pending_intent,
+                    active_reminders,
+                )
+                assistant_msg_id = await asyncio.to_thread(
+                    self.db.add_message,
+                    session_id,
+                    "assistant",
+                    reply_text,
+                    "complete",
+                    request_id,
+                    "action",
+                )
+                yield {"type": "token", "text": reply_text}
+                yield {"type": "action", "action": result}
+                latency_ms = (time.perf_counter() - start) * 1000.0
+                outcome = "action_ok" if result.get("ok") else "action_failed"
+                error_msg = None if result.get("ok") else str(result.get("reason", "unknown error"))
+                await asyncio.to_thread(
+                    self.db.log_request,
+                    request_id,
+                    session_id,
+                    seq,
+                    "action",
+                    "action",
+                    latency_ms,
+                    outcome,
+                    error_msg,
+                )
+                yield {
+                    "type": "done",
+                    "message_id": assistant_msg_id,
+                    "model": "action",
+                    "latency_ms": latency_ms,
+                }
+                return
+
         intent = await parse_intent(
             cleaned_text,
             active_reminders,
             self.rule_parser,
             None if (sensitive or not cloud_ok) else self.llm_parser,
         )
+
+        if intent.kind == "clarify":
+            if intent.time is not None:
+                await asyncio.to_thread(
+                    self.db.set_pending_reminder,
+                    session_id,
+                    intent.time,
+                    self._utc_now().isoformat(),
+                )
+            reply_text = intent.clarification or "What should I remind you about?"
+            assistant_msg_id = await asyncio.to_thread(
+                self.db.add_message,
+                session_id,
+                "assistant",
+                reply_text,
+                "complete",
+                request_id,
+                "action",
+            )
+            yield {"type": "token", "text": reply_text}
+            latency_ms = (time.perf_counter() - start) * 1000.0
+            await asyncio.to_thread(
+                self.db.log_request,
+                request_id,
+                session_id,
+                seq,
+                "action",
+                "action",
+                latency_ms,
+                "clarify",
+                None,
+            )
+            yield {
+                "type": "done",
+                "message_id": assistant_msg_id,
+                "model": "action",
+                "latency_ms": latency_ms,
+            }
+            return
 
         if intent.kind in ("create_reminder", "modify_reminder", "cancel_reminder"):
             result, reply_text = await self._execute_action_intent(
@@ -506,6 +634,9 @@ class AgentManager:
                 self.db.update_message_content(assistant_msg_id, "".join(chunks))
 
         full_text = "".join(chunks)
+        if _HALLUCINATED_ACTION_RE.search(full_text):
+            logger.warning("hallucinated_action_claim_blocked")
+            full_text = _SAFE_NO_ACTION_REPLY
         await asyncio.to_thread(self.db.update_message_content, assistant_msg_id, full_text)
         used_model = (decision.model if decision is not None else None) or initial_model
         if decision is not None and decision.model and decision.model != initial_model:

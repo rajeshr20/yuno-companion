@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
+import logging
 from pathlib import Path
 import sqlite3
+
+import pytest
 
 from companion.action_manager import ActionManager
 from companion.agent_manager import AgentManager
@@ -195,3 +199,169 @@ async def test_rule_parser_end_to_end_actually_make_that_7_pm_no_llm_parser(tmp_
     assert len(executed_rows) == 1
     assert executed_rows[0]["payload"]["time"] == "19:00"
     assert llm.calls == 0
+
+
+async def test_fuzzy_reminder_without_task_and_no_active_clarifies_without_llm(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "companion.db")
+    llm = FakeLLM(chunks=["should not be called"])
+    agent, am = _make_agent(db, llm)
+
+    events = [e async for e in agent.handle_message("s1", "make the remainder at 6")]
+
+    assert llm.calls == 0
+    assert am.list_actions("s1") == []
+    tokens = [e["text"] for e in events if e["type"] == "token"]
+    assert tokens == ["What should I remind you about?"]
+    assert events[-1]["type"] == "done"
+
+
+async def test_hallucinated_action_claim_is_blocked_on_chat_reply(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    db = Database(tmp_path / "companion.db")
+    llm = FakeLLM(chunks=["Reminder set: ", "Rahul at 6 PM"])
+    agent, am = _make_agent(db, llm)
+
+    with caplog.at_level(logging.WARNING):
+        events = [e async for e in agent.handle_message("s1", "set rahul remainder at n7pm")]
+
+    expected_safe = (
+        "I haven't set or changed any reminder. To set one, say for example: "
+        "'Remind me to call Rahul at 6 PM'."
+    )
+    assert events[-1]["type"] == "done"
+    assert am.list_actions("s1") == []
+
+    msgs = db.get_messages("s1")
+    assert msgs[-1]["role"] == "assistant"
+    assert msgs[-1]["content"] == expected_safe
+    assert msgs[-1]["status"] == "complete"
+    assert "hallucinated_action_claim_blocked" in caplog.text
+
+
+async def test_pending_clarification_then_short_task_creates_reminder(tmp_path: Path) -> None:
+    db = Database(tmp_path / "companion.db")
+    llm = FakeLLM(chunks=["unused"])
+    agent, am = _make_agent(db, llm)
+
+    ev1 = [e async for e in agent.handle_message("s1", "make the remainder at 6")]
+    assert [e["text"] for e in ev1 if e["type"] == "token"] == ["What should I remind you about?"]
+    assert db.get_pending_reminder("s1") is not None
+    assert am.list_actions("s1") == []
+
+    ev2 = [e async for e in agent.handle_message("s1", "gym")]
+    assert llm.calls == 0
+    assert db.get_pending_reminder("s1") is None
+    assert any(e["type"] == "action" and e["action"]["ok"] is True for e in ev2)
+
+    actions = am.list_actions("s1")
+    assert len(actions) == 1
+    assert actions[0]["status"] == "PENDING"
+    assert actions[0]["payload"] == {"task": "gym", "time": "18:00"}
+
+
+async def test_pending_clarification_expires_after_five_minutes(tmp_path: Path) -> None:
+    now_box = [datetime(2026, 12, 13, 10, 0, 0, tzinfo=timezone.utc)]
+    db = Database(tmp_path / "companion.db")
+    llm = FakeLLM(chunks=["Normal chat reply."])
+    am = ActionManager(db=db, execution_delay_s=0.5)
+    agent = AgentManager(
+        db=db,
+        llm=llm,
+        action_manager=am,
+        rule_parser=RuleIntentParser(),
+        utc_now=lambda: now_box[0],
+    )
+
+    _ = [e async for e in agent.handle_message("s1", "make the remainder at 6")]
+    assert db.get_pending_reminder("s1") is not None
+
+    now_box[0] = now_box[0] + timedelta(minutes=5, seconds=1)
+    ev2 = [e async for e in agent.handle_message("s1", "gym")]
+    assert llm.calls == 1
+    assert am.list_actions("s1") == []
+    assert db.get_pending_reminder("s1") is None
+    assert ev2[-1]["type"] == "done"
+
+
+async def test_pending_clarification_cleared_by_question(tmp_path: Path) -> None:
+    db = Database(tmp_path / "companion.db")
+    llm = FakeLLM(chunks=["Paris."])
+    agent, am = _make_agent(db, llm)
+
+    _ = [e async for e in agent.handle_message("s1", "make the remainder at 6")]
+    assert db.get_pending_reminder("s1") is not None
+
+    ev2 = [e async for e in agent.handle_message("s1", "what is the capital of France?")]
+    assert llm.calls == 1
+    assert am.list_actions("s1") == []
+    assert db.get_pending_reminder("s1") is None
+    assert ev2[-1]["type"] == "done"
+
+
+async def test_change_time_with_no_active_reminder_returns_deterministic_reply(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "companion.db")
+    llm = FakeLLM(chunks=["unused"])
+    agent, am = _make_agent(db, llm)
+
+    ev = [e async for e in agent.handle_message("s1", "change the time into 4pm")]
+    assert llm.calls == 0
+    assert am.list_actions("s1") == []
+    tokens = [e["text"] for e in ev if e["type"] == "token"]
+    assert tokens == [
+        "You don't have an active reminder to change. "
+        "Say 'Remind me to <task> at <time>' to set one."
+    ]
+
+
+async def test_universal_guard_blocks_hallucinated_claim_on_plain_word_gym(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    db = Database(tmp_path / "companion.db")
+    llm = FakeLLM(chunks=["Got it! ", "I've set a reminder for the gym at 6:00 PM."])
+    agent, am = _make_agent(db, llm)
+
+    with caplog.at_level(logging.WARNING):
+        ev = [e async for e in agent.handle_message("s1", "gym")]
+
+    assert ev[-1]["type"] == "done"
+    assert am.list_actions("s1") == []
+    msgs = db.get_messages("s1")
+    assert msgs[-1]["content"] == (
+        "I haven't set or changed any reminder. To set one, say for example: "
+        "'Remind me to call Rahul at 6 PM'."
+    )
+    assert msgs[-1]["status"] == "complete"
+    assert "hallucinated_action_claim_blocked" in caplog.text
+
+
+async def test_change_time_with_active_reminder_modifies_via_action_layer(tmp_path: Path) -> None:
+    db = Database(tmp_path / "companion.db")
+    llm = FakeLLM(chunks=["unused"])
+    agent, am = _make_agent(db, llm)
+
+    _ = [e async for e in agent.handle_message("s1", "Remind me to gym at 6 PM")]
+    ev2 = [e async for e in agent.handle_message("s1", "change the time into 4pm")]
+    assert llm.calls == 0
+    assert any(e["type"] == "action" and e["action"]["ok"] is True for e in ev2)
+    active = am.active_reminders("s1")
+    assert len(active) == 1
+    assert active[0]["payload"]["time"] == "16:00"
+
+
+async def test_normal_chat_without_reminder_words_streams_unchanged(tmp_path: Path) -> None:
+    db = Database(tmp_path / "companion.db")
+    chunks = ["Why ", "did ", "the ", "chicken?"]
+    llm = FakeLLM(chunks=chunks)
+    agent, _ = _make_agent(db, llm)
+
+    events = [e async for e in agent.handle_message("s1", "Tell me a joke")]
+    tokens = [e["text"] for e in events if e["type"] == "token"]
+    assert tokens == chunks
+    assert events[-1]["type"] == "done"
